@@ -34,6 +34,7 @@ class CmdPublishType(StrEnum):
 class ControllerMode(StrEnum):
     PATH_FOLLOWER = "path_follower"
     VISION_FOLLOWER = "vision_object_follower"
+    POSE_ALIGNMENT = "pose_alignment"
 
 
 class FrameMode(StrEnum):

@@ -31,12 +31,13 @@ from kompass_core.control import (
 # KOMPASS MSGS/SRVS/ACTIONS
 import kompass_interfaces.msg as kompass_msgs
 from kompass_interfaces.srv import StopVisionTracking
-from kompass_interfaces.action import ControlPath, TrackVisionTarget
+from kompass_interfaces.action import AlignToPose, ControlPath, TrackVisionTarget
 
 from ..config import BaseValidators, ComponentConfig, ComponentRunType
 
 # KOMPASS ROS
 from .ros import (
+    ActionClientHandler,
     Topic,
     update_topics,
 )
@@ -46,6 +47,7 @@ from ..utils import ActionReturnType, component_action
 from .component import Component, TFListener
 from ._modes import ControllerMode, FrameMode, PathControlStatus, CmdPublishType
 from ._vision_follower import VisionFollower
+from ._pose_aligner import PoseAligner
 from .utils import init_twist_array_msg
 from .defaults import (
     controller_allowed_inputs,
@@ -92,6 +94,22 @@ class ControllerConfig(ComponentConfig):
     * - **vision_depth_max_age**
       - `float`, `0.2`
       - Largest stamp difference (s) between the vision detections and the separate depth input (`vision_depth`) for the two to be paired; older depth is not used
+
+    * - **alignment_approach_distance**
+      - `float`, `0.5`
+      - Length of the last leg of the alignment path, run along the target's axis so the robot lines up on it (m); 0 drives straight to the standoff pose. An Ackermann robot gets its final heading from this leg alone, so keep it at least twice the turning radius
+
+    * - **alignment_target_timeout**
+      - `float`, `2.0`
+      - Seconds without an alignment target before the pose alignment action aborts
+
+    * - **alignment_turn_timeout**
+      - `float`, `10.0`
+      - Seconds the final turn to the target heading may take before the pose alignment action aborts; catches a robot whose smallest turn rate cannot settle inside the heading tolerance
+
+    * - **failure_budget**
+      - `int`, `5`
+      - Consecutive control steps without a command an action rides out, robot stopped, before it aborts (both the path following and the pose alignment actions)
     ```
     """
 
@@ -118,6 +136,19 @@ class ControllerConfig(ComponentConfig):
         converter=lambda value: (
             CmdPublishType(value) if isinstance(value, str) else value
         ),
+    )
+    # Pose alignment mode
+    alignment_approach_distance: float = field(
+        default=0.5, validator=BaseValidators.in_range(min_value=0.0, max_value=1e2)
+    )
+    alignment_target_timeout: float = field(
+        default=2.0, validator=BaseValidators.in_range(min_value=1e-3, max_value=1e3)
+    )
+    alignment_turn_timeout: float = field(
+        default=10.0, validator=BaseValidators.in_range(min_value=1e-3, max_value=1e3)
+    )
+    failure_budget: int = field(
+        default=5, validator=BaseValidators.in_range(min_value=0, max_value=1e4)
     )
     _mode: Union[str, ControllerMode] = field(
         default=ControllerMode.PATH_FOLLOWER,
@@ -179,6 +210,11 @@ class Controller(Component):
       - [`sensor_msgs.msg.Image`](https://docs.ros.org/en/noetic/api/sensor_msgs/html/msg/Image.html) (depth image aligned with the detection camera), [`sensor_msgs.msg.PointCloud2`](http://docs.ros.org/en/noetic/api/sensor_msgs/html/msg/PointCloud2.html)
       - 1
       - `None` (optional: lifts the detections to 3D instead of the depth embedded in the detections message)
+
+    * - alignment_target
+      - [`geometry_msgs.msg.PoseStamped`](http://docs.ros.org/en/jade/api/geometry_msgs/html/msg/PoseStamped.html), [`geometry_msgs.msg.PoseWithCovarianceStamped`](http://docs.ros.org/en/jade/api/geometry_msgs/html/msg/PoseWithCovarianceStamped.html)
+      - 1
+      - `None` (required for the pose alignment action when the goal carries no target pose)
     ```
 
     ## Outputs:
@@ -211,13 +247,17 @@ class Controller(Component):
       - [`nav_msgs.msg.Odometry`](https://docs.ros.org/en/noetic/api/nav_msgs/html/msg/Odometry.html), [`geometry_msgs.msg.PoseStamped`](http://docs.ros.org/en/jade/api/geometry_msgs/html/msg/PoseStamped.html), [`geometry_msgs.msg.Pose`](http://docs.ros.org/en/jade/api/geometry_msgs/html/msg/Pose.html)[`automatika_embodied_agents.msg.Detection2D`](https://github.com/automatika-robotics/embodied-agents/tree/main/msg)
       - 1
       - ```Topic(name="/tracked_point", msg_type="PoseStamped")```
+    * - reached_end
+      - [`std_msgs.msg.Bool`](http://docs.ros.org/en/noetic/api/std_msgs/html/msg/Bool.html)
+      - 1
+      - ```Topic(name="/alignment_reached", msg_type="Bool")``` (published when the pose alignment action succeeds)
     ```
 
     ## Available Run Types:
     Set directly from Controller 'run_type' property.
 
     - *TIMED*: Compute a new control command periodically if all inputs are available.
-    - *ACTIONSERVER*: Offers a ControlPath ROS action and continuously computes a new control once an action request is received until goal point is reached
+    - *ACTIONSERVER*: Offers a ControlPath ROS action and continuously computes a new control once an action request is received until goal point is reached. In vision follower mode the action is TrackVisionTarget, in pose alignment mode AlignToPose (see ``set_mode``)
 
     ## Usage Example:
     ```python
@@ -299,6 +339,8 @@ class Controller(Component):
 
         elif self.config._mode == ControllerMode.VISION_FOLLOWER:
             self._activate_vision_mode()
+        elif self.config._mode == ControllerMode.POSE_ALIGNMENT:
+            self._activate_alignment_mode()
         else:
             self._activate_follower_mode()
 
@@ -306,6 +348,13 @@ class Controller(Component):
         pass
 
     def custom_create_all_action_servers(self):
+        # A mode switch creates the main action server anew: the previous one
+        # goes first, or both would execute every goal sent to the name
+        if hasattr(self, "action_server"):
+            self.action_server.destroy()
+            self.destroy_service(self._main_action_cancel_srv)
+            self.destroy_client(self._main_action_cancel_client)
+            del self.action_server
         super().create_all_action_servers()
 
     def create_all_subscribers(self):
@@ -336,17 +385,24 @@ class Controller(Component):
             if callback.input_topic.name in self._external_topics:
                 continue
 
-            # In path follower mode -> skip all vision inputs
+            # Each mode subscribes to its own inputs only
             if (
-                self.config._mode == ControllerMode.PATH_FOLLOWER
+                self.config._mode != ControllerMode.VISION_FOLLOWER
                 and callback.input_topic.name in self._vision_mode_inputs()
             ):
                 # skip
                 continue
 
-            # In vision follower mode skip the plan
             if (
-                self.config._mode == ControllerMode.VISION_FOLLOWER
+                self.config._mode != ControllerMode.POSE_ALIGNMENT
+                and callback.input_topic.name
+                == self.in_topic_name(TopicsKeys.ALIGNMENT_TARGET)
+            ):
+                # skip
+                continue
+
+            if (
+                self.config._mode != ControllerMode.PATH_FOLLOWER
                 and callback.input_topic.name
                 == self.in_topic_name(TopicsKeys.GLOBAL_PLAN)
             ):
@@ -458,7 +514,13 @@ class Controller(Component):
             "  - 'search_timeout': max time (seconds) to search before giving up.\n"
             "  - 'pose_x', 'pose_y': pixel coordinates of the target in the image frame if known, otherwise set to 0.\n"
             "The mode is determined by the selected algorithm — setting a vision-based algorithm switches to vision mode, "
-            "and a path-following algorithm switches to path follower mode."
+            "and a path-following algorithm switches to path follower mode.\n"
+            f"- {ControllerMode.POSE_ALIGNMENT.value}: Align the robot at a standoff in front of a target pose "
+            "(a charging station, a stair edge, a door). Enter it with set_mode, then send an align_to_pose goal with:\n"
+            "  - 'target': the pose to align with, given once in any frame; leave its frame_id empty to follow the 'alignment_target' input instead.\n"
+            "  - 'standoff_distance': how far (meters) in front of the target to stop.\n"
+            "  - 'lateral_offset': sideways shift (meters) of the stop point along the target's y axis, 0 for straight ahead.\n"
+            "  - 'distance_tolerance', 'orientation_tolerance': arrival tolerances (meters, radians); 0 keeps the controller's own."
         )
         return base_info + "\n" + control_algorithms + "\n" + modes_info
 
@@ -821,10 +883,136 @@ class Controller(Component):
         # in the action server.
         self._vision_follower.setup()
 
+    @component_action(
+        description={
+            "type": "function",
+            "function": {
+                "name": "set_mode",
+                "description": "Set the controller mode: 'path_follower' to follow the Planner's plan, "
+                "'vision_object_follower' to follow a vision target, or 'pose_alignment' to align the robot "
+                "in front of a target pose through the align_to_pose action. "
+                "Use when the user asks to switch what the controller does.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "description": "The controller mode to use.",
+                            "enum": [mode.value for mode in ControllerMode],
+                        },
+                    },
+                    "required": ["mode"],
+                },
+            },
+        }
+    )
+    def set_mode(self, mode: Union[str, ControllerMode], **_) -> ActionReturnType:
+        """
+        Component action - Set the controller mode
+
+        :param mode: Controller mode
+        :type mode: Union[str, ControllerMode]
+
+        :return: Success, with the reason when the mode could not be set
+        :rtype: ActionReturnType
+        """
+        try:
+            mode = ControllerMode(mode)
+            if mode == self.config._mode:
+                return True, f"Controller mode is already '{mode.value}'"
+            if mode == ControllerMode.VISION_FOLLOWER:
+                self._activate_vision_mode()
+            elif mode == ControllerMode.POSE_ALIGNMENT:
+                self._activate_alignment_mode()
+            else:
+                self._activate_follower_mode()
+        except Exception as e:
+            error = f"Failed to set controller mode to '{mode}': {e}"
+            self.get_logger().error(error)
+            return False, error
+        return True, f"Controller mode set to '{mode.value}'"
+
+    @component_action
+    def align_to_pose(
+        self,
+        target: PoseStamped,
+        standoff_distance: float = 0.0,
+        lateral_offset: float = 0.0,
+        distance_tolerance: float = 0.0,
+        orientation_tolerance: float = 0.0,
+        **_,
+    ) -> ActionReturnType:
+        """A component action to send a goal to the pose alignment action server.
+        Used to trigger the alignment from a pose topic (e.g. a pose published from the UI)
+
+        :param target: Pose to align with, in any TF frame. An empty frame_id follows the 'alignment_target' input instead
+        :type target: PoseStamped
+        :param standoff_distance: Stop this far in front of the target (m), defaults to 0.0
+        :type standoff_distance: float, optional
+        :param lateral_offset: Shift of the stop point along the target's y axis (m), defaults to 0.0
+        :type lateral_offset: float, optional
+        :param distance_tolerance: Arrival tolerance on position (m), defaults to 0.0 (controller's own)
+        :type distance_tolerance: float, optional
+        :param orientation_tolerance: Arrival tolerance on heading (rad), defaults to 0.0 (controller's own)
+        :type orientation_tolerance: float, optional
+
+        :return: If the goal was accepted by the action server, with a reason when it was not
+        :rtype: ActionReturnType
+        """
+        if self.config._mode != ControllerMode.POSE_ALIGNMENT:
+            error = f"Cannot align to pose in '{self.config._mode}' mode, set the '{ControllerMode.POSE_ALIGNMENT.value}' mode first"
+            self.get_logger().error(error)
+            return False, error
+        try:
+            if self._alignment_action_client is None:
+                self._alignment_action_client = ActionClientHandler(
+                    client_node=self,
+                    action_name=self.main_action_name,
+                    action_type=AlignToPose,
+                )
+            goal = AlignToPose.Goal()
+            goal.target = target
+            goal.standoff_distance = float(standoff_distance)
+            goal.lateral_offset = float(lateral_offset)
+            goal.distance_tolerance = float(distance_tolerance)
+            goal.orientation_tolerance = float(orientation_tolerance)
+            if not self._alignment_action_client.send_request(goal):
+                error = f"Alignment goal was not accepted: '{self.main_action_name}' action server on '{self.node_name}' is not available or rejected it"
+                self.get_logger().error(error)
+                return False, error
+        except Exception as e:
+            error = f"Failed to trigger '{self.main_action_name}' action on '{self.node_name}': {e}"
+            self.get_logger().error(error)
+            return False, error
+        return (
+            True,
+            f"Alignment goal sent to '{self.main_action_name}' action server on '{self.node_name}'",
+        )
+
+    def _activate_alignment_mode(self):
+        """Activate pose alignment mode: the AlignToPose action on the alignment target input"""
+        self.action_type = AlignToPose
+        self.main_action_name = "align_to_pose"
+
+        self.config._mode = ControllerMode.POSE_ALIGNMENT
+        # Alignment runs in the world frame like path following
+        self.config._frame_mode = FrameMode.GLOBAL
+
+        if self.run_type != ComponentRunType.ACTION_SERVER:
+            self._old_run_type = self.run_type
+            self.run_type = ComponentRunType.ACTION_SERVER
+
+        if not self.is_node_initialized():
+            return
+
+        self.custom_create_all_subscribers()
+        self.custom_create_all_action_servers()
+
     def _activate_follower_mode(self):
         """Activate path following mode by creating all missing subscriptions"""
         # Set the main action type to path control
         self.action_type = ControlPath
+        self.main_action_name = "control_static_path"
 
         self.config._mode = ControllerMode.PATH_FOLLOWER
         # Path following always runs in the world frame; frame_mode is
@@ -1014,7 +1202,7 @@ class Controller(Component):
         """
         Attaches method to set received plan to the controller
         """
-        if self.config._mode == ControllerMode.VISION_FOLLOWER:
+        if self.config._mode != ControllerMode.PATH_FOLLOWER:
             return
         # Adds callback to set the path in the controller when a new plan is received
         plan_callback = self.get_callback(TopicsKeys.GLOBAL_PLAN)
@@ -1112,6 +1300,7 @@ class Controller(Component):
         self.plan: Optional[Path] = None  # robot plan (global path)
 
         self.transform_inputs_to(TopicsKeys.GLOBAL_PLAN, self.config.frames.world)
+        self.transform_inputs_to(TopicsKeys.ALIGNMENT_TARGET, self.config.frames.world)
 
         # INIT PATH CONTROLLER
         self._robot = Robot(
@@ -1128,6 +1317,11 @@ class Controller(Component):
         # Vision tracking lifecycle helper (owns _vision_controller, detections,
         # depth image and tracked-target state). Dormant in path follower mode.
         self._vision_follower = VisionFollower(self)
+        # Pose alignment lifecycle helper (owns its own DWA follower and the
+        # standoff goal). Dormant outside pose alignment mode.
+        self._pose_aligner = PoseAligner(self)
+        # Client to the component's own pose alignment action server
+        self._alignment_action_client: Optional[ActionClientHandler] = None
 
         # Command queue to send controller command list to the robot
         self._cmds_queue: Queue = Queue()
@@ -1165,31 +1359,73 @@ class Controller(Component):
         :param config_kwargs: Algorithm config overrides, used to pass the
             sensor mount pose once it is known
         """
-        config_class = ControlConfigClasses[self.algorithm]
+        self._path_controller = self._make_core_controller(
+            self.algorithm, self._robot, **config_kwargs
+        )
+
+    def _make_core_controller(
+        self, algorithm: ControllersID, robot: Robot, **config_kwargs
+    ) -> ControllerType:
+        """Build a core algorithm object for a robot model, configured from the
+        component's settings and the config file, then from the given overrides.
+
+        :param algorithm: The core algorithm
+        :type algorithm: ControllersID
+        :param robot: Robot model the algorithm controls
+        :type robot: Robot
+        :param config_kwargs: Algorithm config overrides, such as the sensor
+            mount pose once it is known or the goal tolerances of an action
+        :return: The algorithm object
+        :rtype: ControllerType
+        """
+        config_class = ControlConfigClasses[algorithm]
         # Check for acceptance since the config classes do not all share the same common set of fields
         accepted = {attribute.name.lstrip("_") for attribute in fields(config_class)}
         dropped = set(config_kwargs) - accepted
         if dropped:
             self.get_logger().debug(
-                f"'{self.algorithm}' config takes no {sorted(dropped)} -> ignored"
+                f"'{algorithm}' config takes no {sorted(dropped)} -> ignored"
             )
         # Get default controller configuration and update it from user defined config
         _controller_config = self._configure_algorithm(config_class())
 
         # Update with given config arguments, if any.
-        # This is used to pass the sensor mount pose once it is known.
         for name, value in config_kwargs.items():
             if name in accepted:
                 setattr(_controller_config, name, value)
 
-        self._path_controller = ControlClasses[self.algorithm](
-            robot=self._robot,
+        return ControlClasses[algorithm](
+            robot=robot,
             config=_controller_config,
             ctrl_limits=self.robot_ctrl_limits,
             config_file=self._config_file,
-            config_root_name=f"{self.node_name}.{self.config.algorithm}",
+            config_root_name=f"{self.node_name}.{algorithm}",
             control_time_step=self.config.control_time_step,
         )
+
+    def _scan_mount_pose_kwargs(self) -> Optional[Dict[str, np.ndarray]]:
+        """The sensor mount pose a core algorithm needs to place a laser scan,
+        as its config overrides.
+
+        Only a laser scan read directly needs it: it reaches the core in the
+        sensor frame. The pose comes from the scan's own ``frame_id``, so it is
+        only knowable once a scan has arrived.
+
+        :return: Empty when no mount pose is needed, the overrides once the
+            pose is known, None while it is needed but not yet available
+        :rtype: Optional[Dict[str, np.ndarray]]
+        """
+        if not self.direct_sensor or not isinstance(
+            self.get_callback(TopicsKeys.SPATIAL_SENSOR), LaserScanCallback
+        ):
+            return {}
+        sensor_tf = self._sensor_tf_listener
+        if not sensor_tf or not sensor_tf.got_transform:
+            return None
+        return {
+            "proximity_sensor_position_to_robot": sensor_tf.translation,
+            "proximity_sensor_rotation_to_robot": sensor_tf.rotation,
+        }
 
     def _apply_sensor_mount_pose(self) -> None:
         """Hand the sensor-to-body mount pose to the core, once it is known.
@@ -1203,26 +1439,20 @@ class Controller(Component):
         if self._sensor_mount_pose_set or self._path_controller is None:
             return
 
-        if not self.direct_sensor or not isinstance(
-            self.get_callback(TopicsKeys.SPATIAL_SENSOR), LaserScanCallback
-        ):
-            # If a map is being used or direct sensor data is not laserscan, the core does not need a mount pose and can be built once at init time
-            self._sensor_mount_pose_set = True
-            return
-
-        sensor_tf = self._sensor_tf_listener
-        if not sensor_tf or not sensor_tf.got_transform:
+        mount_pose = self._scan_mount_pose_kwargs()
+        if mount_pose is None:
             self.get_logger().warning(
                 "Waiting for the transform from the laser scan frame to "
                 f"'{self.config.frames.robot_base}' to place the scan...",
                 throttle_duration_sec=5.0,
             )
             return
+        if not mount_pose:
+            # If a map is being used or direct sensor data is not laserscan, the core does not need a mount pose and can be built once at init time
+            self._sensor_mount_pose_set = True
+            return
 
-        self._build_path_controller(
-            proximity_sensor_position_to_robot=sensor_tf.translation,
-            proximity_sensor_rotation_to_robot=sensor_tf.rotation,
-        )
+        self._build_path_controller(**mount_pose)
         self._sensor_mount_pose_set = True
         # The rebuild dropped the path the previous object was tracking.
         # `self.plan` is the guarded world-frame read refreshed by
@@ -1373,22 +1603,6 @@ class Controller(Component):
             # Obstacles exist but could not be put in the frame the core reads
             return PathControlStatus.WAITING_INPUTS
 
-        ranges = None
-        angles = None
-        points = None
-        local_map = None
-
-        if self.direct_sensor:
-            if isinstance(self.sensor_data, LaserScanData):
-                ranges = self.sensor_data.ranges
-                angles = self.sensor_data.angles
-            elif isinstance(self.sensor_data, PointCloudData):
-                # The controller works on cartesian obstacle points, decoded
-                # from the raw buffer by the container and cached there
-                points = self.sensor_data.xyz
-        else:
-            local_map = self.local_map
-
         if self.reached_point(self._goal_point):
             self._stop_robot()
             return PathControlStatus.GOAL_REACHED
@@ -1398,12 +1612,8 @@ class Controller(Component):
         with self._core_lock:
             cmd_found: bool = self._path_controller.loop_step(
                 current_state=self.robot_state,  # type: ignore
-                ranges=ranges,
-                angles=angles,
-                points=points,
-                local_map=local_map,
-                local_map_resolution=getattr(self, "local_map_resolution", None),
                 debug=self.config.debug,
+                **self._core_obstacle_kwargs(),
             )
 
             # LOG CONTROLLER INFO
@@ -1437,6 +1647,39 @@ class Controller(Component):
         self._publish(*commands)
 
         return PathControlStatus.RUNNING
+
+    def _core_obstacle_kwargs(self) -> Dict[str, Any]:
+        """The obstacle input of the current step as the core's ``loop_step``
+        keyword arguments: a laser scan's ranges and angles, a point cloud's
+        points, or the local map, whichever is in use. Call after
+        ``_update_sensor_data`` delivered it.
+
+        :return: Keyword arguments for the core's ``loop_step``
+        :rtype: Dict[str, Any]
+        """
+        ranges = None
+        angles = None
+        points = None
+        local_map = None
+
+        if self.direct_sensor:
+            if isinstance(self.sensor_data, LaserScanData):
+                ranges = self.sensor_data.ranges
+                angles = self.sensor_data.angles
+            elif isinstance(self.sensor_data, PointCloudData):
+                # The controller works on cartesian obstacle points, decoded
+                # from the raw buffer by the container and cached there
+                points = self.sensor_data.xyz
+        else:
+            local_map = self.local_map
+
+        return {
+            "ranges": ranges,
+            "angles": angles,
+            "points": points,
+            "local_map": local_map,
+            "local_map_resolution": getattr(self, "local_map_resolution", None),
+        }
 
     def _vision_mode_inputs(self) -> List[str]:
         """Helper method to get the names of the topics required for the vision follower mode
@@ -1530,6 +1773,7 @@ class Controller(Component):
         self._reached_end: bool = False
         # Told apart from a stop coming from outside, which sets the same latch
         reached = False
+        failed_steps = 0
 
         while True:
             if self._reached_end:
@@ -1544,8 +1788,20 @@ class Controller(Component):
                 self._reached_end = True
                 reached = True
                 break
-            if status in (PathControlStatus.FAILED, PathControlStatus.IDLE):
+            if status == PathControlStatus.IDLE:
                 break
+            if status == PathControlStatus.FAILED:
+                # One step without a command is usually one cloud: a return
+                # inside the braking distance that is gone the next tick. Stop
+                # and ride it out; abort once the budget is spent
+                failed_steps += 1
+                self._stop_robot()
+                if failed_steps > self.config.failure_budget:
+                    break
+                time.sleep(1 / self.config.loop_rate)
+                continue
+            if status == PathControlStatus.RUNNING:
+                failed_steps = 0
 
             # RUNNING or WAITING_INPUTS: keep the action alive, publish feedback
             # TODO: Add an option to update the computation time using timeit and send it in feedback, for controller performance tracking
@@ -1588,20 +1844,21 @@ class Controller(Component):
 
     def main_action_callback(
         self, goal_handle
-    ) -> Union[ControlPath.Result, TrackVisionTarget.Result]:
+    ) -> Union[ControlPath.Result, TrackVisionTarget.Result, AlignToPose.Result]:
         """
         Executes the selected control action
 
         :param goal_handle: Action request
-        :type goal_handle: ControlPath | TrackVisionTarget
+        :type goal_handle: ControlPath | TrackVisionTarget | AlignToPose
 
         :return: Action result
-        :rtype: Union[ControlPath.Result, TrackVisionTarget.Result]
+        :rtype: Union[ControlPath.Result, TrackVisionTarget.Result, AlignToPose.Result]
         """
         if self.config._mode == ControllerMode.VISION_FOLLOWER:
             return self._vision_follower.execute_action(goal_handle)
-        else:
-            return self._path_tracking_callback(goal_handle)
+        if self.config._mode == ControllerMode.POSE_ALIGNMENT:
+            return self._pose_aligner.execute_action(goal_handle)
+        return self._path_tracking_callback(goal_handle)
 
     def reached_point(self, goal_point: Optional[RobotState]) -> bool:
         """
@@ -1633,8 +1890,8 @@ class Controller(Component):
         """
         self.get_logger().debug("In execution step")
         # PATH FOLLOWER MODE
-        if self.config._mode == ControllerMode.VISION_FOLLOWER:
-            # If vision mode is activated -> do nothing
+        if self.config._mode != ControllerMode.PATH_FOLLOWER:
+            # The vision and alignment modes run through their action servers
             return
 
         if self._reached_end:
