@@ -1,0 +1,20 @@
+# Align the robot at a standoff in front of a target pose (a charger's post pair,
+# a stair edge, a door). The target's x axis points away from the thing to align
+# with, toward the side the robot approaches from. The robot stops
+# 'standoff_distance' along that axis, shifted 'lateral_offset' along the
+# target's y axis, facing the target.
+
+geometry_msgs/PoseStamped target   # Target given once, in any TF frame. Leave frame_id empty to follow the 'alignment_target' input instead
+float64 standoff_distance          # Stop this far in front of the target (m)
+float64 lateral_offset             # Shift of the stop point along the target's y axis (m)
+float64 distance_tolerance         # Arrival tolerance on position (m); 0 keeps the controller's goal_dist_tolerance
+float64 orientation_tolerance      # Arrival tolerance on heading (rad); 0 keeps the controller's goal_orientation_tolerance
+---
+# Result
+bool success
+float64 distance_error             # Distance left to the standoff pose (m)
+float64 orientation_error          # Heading left to turn (rad)
+---
+# Feedback
+float64 distance_error
+float64 orientation_error
