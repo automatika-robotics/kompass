@@ -29,6 +29,7 @@ __all__ = [
     "PointStampedCallback",
     "PoseCallback",
     "PoseStampedCallback",
+    "PoseWithCovarianceStampedCallback",
     "LaserScanCallback",
     "PointCloudCallback",
     "RangeCallback",
@@ -354,6 +355,27 @@ class PoseStampedCallback(PoseCallback):
             robot_state = center_state.front_state_from_center_state(self._robot_radius)
             return robot_state
         return center_state
+
+
+class PoseWithCovarianceStampedCallback(PoseCallback):
+    """
+    ROS2 PoseWithCovarianceStamped Callback Handler to get a pose as a 2D state. The covariance is not read.
+    """
+
+    def _get_output(
+        self, transformation: Optional[TransformStamped] = None, **_
+    ) -> Optional[RobotState]:
+        """
+        Gets the RobotState by applying the transform to the pose if given.
+        :returns:   Pose as a state
+        :rtype:     Optional[RobotState]
+        """
+        if not self.msg:
+            return None
+        pose = self.msg.pose.pose
+        if transformation or self.transformation:
+            pose = self._transform(pose, transformation or self.transformation)
+        return self._process(pose)
 
 
 class TwistStampedCallback(GenericCallback):

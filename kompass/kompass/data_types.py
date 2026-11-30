@@ -13,6 +13,9 @@ from ros_sugar.supported_types import Point as BasePoint
 from ros_sugar.supported_types import PointStamped as BasePointStamped
 from ros_sugar.supported_types import Pose as BasePose
 from ros_sugar.supported_types import PoseStamped as BasePoseStamped
+from ros_sugar.supported_types import (
+    PoseWithCovarianceStamped as BasePoseWithCovarianceStamped,
+)
 from ros_sugar.supported_types import SupportedType, Twist
 
 # ROS MESSAGES
@@ -38,6 +41,7 @@ from .callbacks import (
     PointStampedCallback,
     PoseCallback,
     PoseStampedCallback,
+    PoseWithCovarianceStampedCallback,
     TrackingsCallback,
     DetectionsCallback,
     TwistStampedCallback,
@@ -47,6 +51,7 @@ from .callbacks import (
 __all__ = [
     "Pose",
     "PoseStamped",
+    "PoseWithCovarianceStamped",
     "Point",
     "PointStamped",
     "OccupancyGrid",
@@ -166,6 +171,12 @@ class PoseStamped(BasePoseStamped):
     """Class to support ROS2 geometry_msgs/msg/PoseStamped message"""
 
     callback = PoseStampedCallback
+
+
+class PoseWithCovarianceStamped(BasePoseWithCovarianceStamped):
+    """Class to support ROS2 geometry_msgs/msg/PoseWithCovarianceStamped message"""
+
+    callback = PoseWithCovarianceStampedCallback
 
 
 class Odometry(BaseOdometry):
