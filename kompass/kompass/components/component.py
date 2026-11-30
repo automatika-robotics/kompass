@@ -493,7 +493,9 @@ class Component(BaseComponent):
         topic_name = self.in_topic_name(key)
         # If the key does not correspond to a None value -> update topic
         if isinstance(topic_name, str):
-            self.in_topics[idx].from_file(config_file, f"{self.node_name}.inputs.{key}")
+            self._inputs_list[idx].from_file(
+                config_file, f"{self.node_name}.inputs.{key}"
+            )
         # TODO handle List case
         else:
             # Create a dummy topic to parse the value from file
@@ -523,7 +525,7 @@ class Component(BaseComponent):
         topic_updated: bool = False
         topic_name = self.out_topic_name(key)
         if isinstance(topic_name, str):
-            self.out_topics[idx].from_file(
+            self._outputs_list[idx].from_file(
                 config_file, f"{self.node_name}.outputs.{key}"
             )
         else:
