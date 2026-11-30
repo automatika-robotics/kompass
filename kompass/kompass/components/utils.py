@@ -1,10 +1,46 @@
+import math
 import numpy as np
-from typing import List, Optional, Tuple, Union
-from geometry_msgs.msg import Twist
+from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry
+from tf2_geometry_msgs import do_transform_pose
 from kompass_core.models import RobotState
+from kompass_core.utils.geometry import convert_to_plus_minus_pi
 
 from kompass_interfaces.msg import TwistArray
+
+if TYPE_CHECKING:
+    from .component import Component
+
+
+def standoff_pose(target: RobotState, standoff: float, lateral: float) -> RobotState:
+    """The pose ``standoff`` ahead of the target along its x axis, shifted
+    ``lateral`` along its y axis, facing the target."""
+    c, s = math.cos(target.yaw), math.sin(target.yaw)
+    return RobotState(
+        x=target.x + c * standoff - s * lateral,
+        y=target.y + s * standoff + c * lateral,
+        yaw=convert_to_plus_minus_pi(target.yaw + math.pi),
+    )
+
+
+def world_state_from_pose(
+    component: "Component", target: PoseStamped
+) -> Optional[RobotState]:
+    """A pose given in any TF frame, as a 2D state in the component's world
+    frame, or None until the transform from its frame is known."""
+    world = component.config.frames.world
+    pose = target.pose
+    if target.header.frame_id != world:
+        listener = component.get_transform_listener(target.header.frame_id, world)
+        if not listener.got_transform:
+            return None
+        pose = do_transform_pose(pose, listener.transform)
+    return RobotState(
+        x=pose.position.x,
+        y=pose.position.y,
+        yaw=2 * math.atan2(pose.orientation.z, pose.orientation.w),
+    )
 
 
 def ros_odometry_to_2d_pose(odom_msg: Odometry) -> RobotState:

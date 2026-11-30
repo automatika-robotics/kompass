@@ -52,6 +52,9 @@ class TopicsKeys(StrEnum):
     * - VISION_DEPTH
       - vision_depth
       - Depth source for lifting vision detections to 3D. A depth image aligned with the detection camera or a point cloud (e.g. 3D LiDAR)
+    * - ALIGNMENT_TARGET
+      - alignment_target
+      - Pose the robot aligns in front of in the Controller's pose alignment mode, streamed by whatever detects it
     * - LOCAL_PLAN
       - local_plan
       - Short-term path plan considering immediate surroundings
@@ -103,6 +106,7 @@ class TopicsKeys(StrEnum):
     VISION_DETECTIONS = "vision_detections"
     DEPTH_CAM_INFO = "depth_camera_info"
     VISION_DEPTH = "vision_depth"
+    ALIGNMENT_TARGET = "alignment_target"
     # Calculated
     LOCAL_PLAN = "local_plan"
     PATH_SAMPLES = "path_samples"
@@ -128,6 +132,9 @@ controller_allowed_inputs: Dict[TopicsKeys, AllowedTopics] = {
     TopicsKeys.VISION_DETECTIONS: AllowedTopics(types=["Detections", "Trackings"]),
     TopicsKeys.DEPTH_CAM_INFO: AllowedTopics(types=["CameraInfo"]),
     TopicsKeys.VISION_DEPTH: AllowedTopics(types=["Image", "PointCloud2"]),
+    TopicsKeys.ALIGNMENT_TARGET: AllowedTopics(
+        types=["PoseStamped", "PoseWithCovarianceStamped"]
+    ),
 }
 
 controller_allowed_outputs: Dict[TopicsKeys, AllowedTopics] = {
@@ -137,6 +144,7 @@ controller_allowed_outputs: Dict[TopicsKeys, AllowedTopics] = {
     TopicsKeys.LOCAL_PLAN: AllowedTopics(types=["Path"]),
     TopicsKeys.PATH_SAMPLES: AllowedTopics(types=["Path"]),
     TopicsKeys.TRACKED_POINT: AllowedTopics(types=["Odometry", "PoseStamped", "Pose"]),
+    TopicsKeys.REACHED_END: AllowedTopics(types=["Bool"]),
 }
 
 # Create default inputs - Used if no inputs config is provided to the controller
@@ -150,6 +158,7 @@ controller_default_inputs: Dict[TopicsKeys, Optional[Topic]] = {
     TopicsKeys.VISION_DETECTIONS: None,  # No default topic is assigned. Should be provided by the user to use the vision tracking action
     TopicsKeys.DEPTH_CAM_INFO: None,  # No default topic is assigned. Should be provided by the user to use the vision tracking action
     TopicsKeys.VISION_DEPTH: None,  # No default topic is assigned. Optional: a depth image or point cloud used to lift the detections (instead embedded depth in the detections message)
+    TopicsKeys.ALIGNMENT_TARGET: None,  # No default topic is assigned. Should be provided by the user to align to a streamed target in the pose alignment action
 }
 
 # Create default outputs - Used if no outputs config is provided to the controller
@@ -162,6 +171,7 @@ controller_default_outputs: Dict[TopicsKeys, Topic] = {
     TopicsKeys.TRACKED_POINT: Topic(name="/tracked_point", msg_type="PoseStamped"),
     TopicsKeys.LOCAL_PLAN: Topic(name="/local_path", msg_type="Path"),
     TopicsKeys.PATH_SAMPLES: Topic(name="/debug_samples", msg_type="Path"),
+    TopicsKeys.REACHED_END: Topic(name="/alignment_reached", msg_type="Bool"),
 }
 
 # MAP SERVER
