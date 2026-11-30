@@ -901,7 +901,7 @@ class Planner(Component):
 
                 try:
                     # Solve the planning problem
-                    path = self.ompl_planner.solve()
+                    path = self.ompl_planner.solve(replan=self.path is not None)
                 except Exception as e:
                     self.get_logger().error(
                         f"OMPL failed to find a solution. Got exception: {e}"
