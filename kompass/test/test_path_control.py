@@ -79,6 +79,7 @@ def make_path_controller_stub(**overrides) -> Controller:
     c.config.topic_subscription_timeout = 0.01
     c.config.loop_rate = 1000.0
     c.config.debug = False
+    c.config.failure_budget = 5
     # The algorithm setter on the real config is a converter; stub the enum directly
     from kompass_core.control import ControllersID
     c.config.algorithm = ControllersID.DWA
@@ -394,8 +395,10 @@ class TestPathTrackingCallbackDispatch:
     def test_aborts_on_failed(self):
         c = make_path_controller_stub()
         gh = self._prep(c)
+        # Failed steps beyond the budget end the goal
         c._path_control = MagicMock(
-            side_effect=[PathControlStatus.RUNNING, PathControlStatus.FAILED]
+            side_effect=[PathControlStatus.RUNNING]
+            + [PathControlStatus.FAILED] * (c.config.failure_budget + 1)
         )
 
         c._path_tracking_callback(gh)
@@ -918,3 +921,60 @@ class TestStoppingPathTracking:
 
         goal_handle.abort.assert_called_once()
         goal_handle.succeed.assert_not_called()
+
+
+class TestFailureBudget:
+    """A step without a command is usually one cloud: the action stops the
+    robot and rides it out, aborting only once the budget is spent"""
+
+    def _action_stub(self, statuses):
+        c = make_path_controller_stub()
+        c.resolve_input_tf = MagicMock(return_value=(True, None))
+        c._vision_mode_inputs = MagicMock(return_value=[])
+        c.callbacks_inputs_check = MagicMock(return_value=True)
+        c._read_plan = MagicMock(return_value=None)
+        c._path_control = MagicMock(side_effect=statuses)
+        goal_handle = MagicMock(
+            request=SimpleNamespace(algorithm_name="", global_path=None)
+        )
+        return c, goal_handle
+
+    def test_one_failed_step_does_not_end_the_goal(self):
+        c, goal_handle = self._action_stub([
+            PathControlStatus.RUNNING,
+            PathControlStatus.FAILED,
+            PathControlStatus.RUNNING,
+            PathControlStatus.GOAL_REACHED,
+        ])
+
+        Controller._path_tracking_callback(c, goal_handle)
+
+        goal_handle.succeed.assert_called_once()
+        goal_handle.abort.assert_not_called()
+        assert c._path_control.call_count == 4
+        # Stopped on the failed step and once more at the end of the goal
+        assert len(c._stop_robot_calls) == 2
+
+    def test_aborts_once_the_budget_is_spent(self):
+        c, goal_handle = self._action_stub(
+            [PathControlStatus.FAILED] * (c_budget := 5 + 1) + [PathControlStatus.RUNNING]
+        )
+
+        Controller._path_tracking_callback(c, goal_handle)
+
+        goal_handle.abort.assert_called_once()
+        goal_handle.succeed.assert_not_called()
+        assert c._path_control.call_count == c_budget
+
+    def test_a_found_command_resets_the_count(self):
+        c, goal_handle = self._action_stub(
+            [PathControlStatus.FAILED] * 5
+            + [PathControlStatus.RUNNING]
+            + [PathControlStatus.FAILED] * 5
+            + [PathControlStatus.GOAL_REACHED]
+        )
+
+        Controller._path_tracking_callback(c, goal_handle)
+
+        goal_handle.succeed.assert_called_once()
+        goal_handle.abort.assert_not_called()
