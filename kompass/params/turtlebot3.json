@@ -65,11 +65,11 @@
         "algorithm": "ompl",
         "ompl": {
             "log_level": "WARN",
-            "planning_timeout": 10.0,
-            "planner_id": "ompl.geometric.KPIECE1",
-            "KPIECE1": {
-                "optimization_objective": "MaximizeMinClearanceObjective"
-            }
+            "optimization_objective": "PathLengthAndClearanceObjective",
+            "clearance_weight": 0.5,
+            "planner_id": "ompl.geometric.RRTstar",
+            "planning_timeout": 2.0,
+            "replanning_timeout": 0.5
         }
     }
 }

@@ -60,7 +60,10 @@ planner:
   algorithm: 'ompl'
   ompl:
     log_level: 'WARN'
-    planning_timeout: 10.0
-    planner_id: 'ompl.geometric.KPIECE1'
-    KPIECE1:
-      optimization_objective: 'MaximizeMinClearanceObjective'
+    # Shortest path that keeps away from obstacles where there is room
+    optimization_objective: 'PathLengthAndClearanceObjective'
+    clearance_weight: 0.5
+    # An optimizing planner: it improves the path until the timeout
+    planner_id: 'ompl.geometric.RRTstar'
+    planning_timeout: 2.0     # First plan towards a goal (s)
+    replanning_timeout: 0.5   # Replans towards the same goal, at every loop_rate tick (s)
