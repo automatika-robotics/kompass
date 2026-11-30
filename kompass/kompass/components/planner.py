@@ -46,6 +46,7 @@ from .defaults import (
     planner_default_inputs,
     planner_default_outputs,
 )
+from .utils import standoff_pose, world_state_from_pose
 
 
 @define
@@ -511,6 +512,54 @@ class Planner(Component):
         return (
             True,
             f"Goal ({goal_x}, {goal_y}) sent to '{self.main_action_name}' action server on '{self.node_name}'",
+        )
+
+    @component_action
+    def go_to_standoff(
+        self,
+        target: PoseStamped,
+        distance: float = 0.0,
+        lateral_offset: float = 0.0,
+        tolerance_dist: float = 0.1,
+        tolerance_ori: float = 0.1,
+        **_,
+    ) -> ActionReturnType:
+        """A component action to drive in front of a target pose (a charging
+        station, a door) through the main planner action: to the pose 'distance'
+        along the target's x axis, shifted 'lateral_offset' along its y axis,
+        facing the target. Used to bring the robot close to a target the
+        Controller then aligns with.
+
+        :param target: Pose of the target, in any TF frame. Its x axis points out of its front
+        :type target: PoseStamped
+        :param distance: Distance in front of the target to drive to (m), defaults to 0.0
+        :type distance: float, optional
+        :param lateral_offset: Shift of the goal along the target's y axis (m), defaults to 0.0
+        :type lateral_offset: float, optional
+        :param tolerance_dist: Distance to the goal within which it is reached (m), defaults to 0.1
+        :type tolerance_dist: float, optional
+        :param tolerance_ori: Orientation error within which the goal is reached (rad), defaults to 0.1
+        :type tolerance_ori: float, optional
+
+        :return: If the goal was accepted by the action server, with a reason when it was not
+        :rtype: ActionReturnType
+        """
+        if not target.header.frame_id:
+            error = "The target pose has no frame_id -> cannot place it on the map"
+            self.get_logger().error(error)
+            return False, error
+        target_state = world_state_from_pose(self, target)
+        if target_state is None:
+            error = f"The transform from '{target.header.frame_id}' to '{self.config.frames.world}' is not available yet"
+            self.get_logger().error(error)
+            return False, error
+        goal = standoff_pose(target_state, distance, lateral_offset)
+        return self.trigger_main_action_server(
+            goal_x=goal.x,
+            goal_y=goal.y,
+            goal_orientation=goal.yaw,
+            tolerance_dist=tolerance_dist,
+            tolerance_ori=tolerance_ori,
         )
 
     def _clear_path(self, *_, **__):
