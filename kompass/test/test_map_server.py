@@ -26,6 +26,7 @@ from kompass.robot import (  # noqa: E402
 from kompass.components.defaults import TopicsKeys  # noqa: E402
 from kompass.ros import Topic  # noqa: E402
 from ros_sugar.config import QoSConfig  # noqa: E402
+from ros_sugar.io.supported_types import OccupancyGrid as OccupancyGridType  # noqa: E402
 
 
 def make_map_server_stub(**config) -> MapServer:
@@ -118,6 +119,30 @@ class TestMapPublishing:
             assert m.convert_map_from_file() is False
 
         assert map_publish_calls(m) == 0
+
+
+class TestMapFromYaml:
+    def test_the_published_grid_has_the_layout_of_the_image(self, tmp_path):
+        """An image starts at the top left, a ROS grid at the origin, bottom
+        left. The map is not square, so swapped axes show up"""
+        pixels = np.full((3, 4), 255, dtype=np.uint8)  # 4 wide, 3 high
+        pixels[0, 0] = 0  # occupied, top left
+        (tmp_path / "map.pgm").write_bytes(b"P5\n4 3\n255\n" + pixels.tobytes())
+        (tmp_path / "map.yaml").write_text(
+            "image: map.pgm\nresolution: 0.5\norigin: [-1.0, -2.0, 0.0]\n"
+            "negate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.196\n"
+        )
+        m = make_map_server_stub()
+        m._read_map_from_yaml(str(tmp_path / "map.yaml"))
+
+        msg = OccupancyGridType.convert(
+            m._grid_data, resolution=m._grid_res, origin=m._grid_origin
+        )
+
+        assert (msg.info.width, msg.info.height) == (4, 3)
+        grid = np.array(msg.data, dtype=np.int8).reshape(msg.info.height, msg.info.width)
+        assert grid[2, 0] == 100  # top row of the map, x = 0
+        assert (grid == 0).sum() == 11
 
 
 class TestMapOutputQoS:

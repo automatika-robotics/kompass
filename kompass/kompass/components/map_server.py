@@ -351,8 +351,8 @@ class MapServer(Component):
         data[img_normalized >= occupied_thresh] = 100
         data[img_normalized <= free_thresh] = 0
 
-        # OccupancyGrid items
-        self._grid_data = data
+        # The image's first row is the top of the map; the grid is [x][y] from the origin
+        self._grid_data = np.flipud(data).T
         self._grid_res = resolution
         self._grid_origin = Pose()
         self._grid_origin.position.x = origin[0]
